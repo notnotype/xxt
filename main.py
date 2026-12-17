@@ -80,7 +80,8 @@ class QuestionParser:
 
     QUESTION_XPATH = ('//div[contains(concat(" ", normalize-space(@class), " "), " zm_box ") '
                       'and contains(concat(" ", normalize-space(@class), " "), " bgColor ")]')
-    ANSWER_XPATH = '//div[contains(concat(" ", normalize-space(@class), " "), " zr_bg ")]'
+    ANSWER_XPATH = ('//div[contains(concat(" ", normalize-space(@class), " "), " zr_bg ") '
+                    'or contains(concat(" ", normalize-space(@class), " "), " zr_bg1 ")]')
 
     @staticmethod
     def _text(element) -> str:
@@ -215,12 +216,14 @@ class XXT:
             )
         exam_id = result.group(1)
         answer_result = re.search(r'examAnswerId=([^&"\'\s]+)', resp.text, re.I)
-        if answer_result:
+        if answer_result and answer_result.group(1) not in ('', '0'):
             self._exam_answer_ids[exam_id] = answer_result.group(1)
         return exam_id
 
     def get_answer_url(self, course_id, class_id, cpi, exam_id):
-        answer_id = self._exam_answer_ids.get(exam_id, '301964')
+        answer_id = self._exam_answer_ids.get(exam_id)
+        if not answer_id or answer_id == '0':
+            answer_id = '301964'
         query = urlencode({
             'courseId': course_id,
             'classId': class_id,

@@ -48,6 +48,24 @@ class QuestionParserTests(unittest.TestCase):
 
         self.assertEqual("missing_answer", question.status)
 
+    def test_parses_fill_in_the_blank_zr_bg1_answer_without_shifting_following_questions(self):
+        page = '''
+        <div class="zm_box bgColor">1、填空题（）</div>
+        <div class="zr_bg1">正确答案：<ul><li><p>第一空：科学</p></li></ul>我的答案：</div>
+        <div class="zm_box bgColor">1、判断题</div>
+        <div class="zr_bg">正确答案：对我的答案：</div>
+        '''
+
+        report = QuestionParser().parse(page)
+
+        self.assertEqual(2, report.source_question_count)
+        self.assertEqual(2, report.parsed_question_count)
+        self.assertEqual([], report.diagnostics)
+        self.assertEqual("parsed", report.questions[0].status)
+        self.assertEqual("正确答案：第一空：科学我的答案：", report.questions[0].answer)
+        self.assertEqual("parsed", report.questions[1].status)
+        self.assertEqual("正确答案：对我的答案：", report.questions[1].answer)
+
 
 if __name__ == "__main__":
     unittest.main()

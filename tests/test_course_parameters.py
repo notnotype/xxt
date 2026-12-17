@@ -21,6 +21,15 @@ class CourseParameterTests(unittest.TestCase):
         self.assertEqual("exam-1", exam_id)
         self.assertIn("examAnswerId=answer-9", client.get_answer_url("course", "class", "cpi", exam_id))
 
+    def test_falls_back_to_default_exam_answer_id_when_start_page_returns_zero(self):
+        client = XXT()
+        client.get = lambda _: FakeResponse('redirect?examId=exam-1&examAnswerId=0&')
+
+        exam_id = client.get_exam_id("course", "class", "cpi", "directory")
+
+        self.assertEqual("exam-1", exam_id)
+        self.assertIn("examAnswerId=301964", client.get_answer_url("course", "class", "cpi", exam_id))
+
     def test_uses_manual_class_id_and_cpi_without_requesting_course_page(self):
         client = XXT()
         client.get = lambda _: self.fail("manual parameters should not request the course page")
