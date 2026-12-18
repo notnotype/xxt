@@ -127,3 +127,5 @@ dmypy.json
 
 out/*
 out/
+.xxt_session.json
+.DS_Store

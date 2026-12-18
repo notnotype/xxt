@@ -14,23 +14,41 @@ python -m pip install -r requirements.txt
 
 ## 使用
 
+直接运行程序会登录学习通（并复用本地 `.xxt_session.json` 登录态，避免每次重登），进入**交互式选课菜单**，可按序号、范围（如 `1,3`、`1-3`）、`a`（全部）连续导出多门课程，并随时切换导出格式或输出目录：
+
+```shell
+python main.py
+```
+
+如需切换账号或强制重新登录：
+
+```shell
+python main.py --relogin
+```
+
 先列出当前账号可导出的自测课程：
 
 ```shell
 python main.py --list-courses
 ```
 
-导出指定课程（默认生成 JSON 和 TXT）：
+导出指定课程（默认生成符合 [HFUT-QuestionBank Schema](https://github.com/Junpgle/HFUT-QuestionBank/blob/main/docs/schemas/question-bank.schema.json) 的 `.qbank.json`）：
 
 ```shell
 python main.py --course-id 课程ID
 ```
 
-同时生成可筛选的 Excel 文件：
+同时生成多种格式（可选 `qbank`、`json`、`txt`、`xlsx`）：
 
 ```shell
-python main.py --course-id 课程ID --format json txt xlsx --output-dir out
+python main.py --course-id 课程ID --format qbank json txt xlsx --output-dir out
 ```
+
+常用登录态参数：
+
+- `--relogin`：忽略本地缓存的 `.xxt_session.json`，强制重新登录。
+- `--no-session`：不读取也不保存本地登录状态。
+- `-i` / `--interactive`：强制进入交互式选课菜单。
 
 当课程页面结构变化、自动获取不到参数时，可以在已知参数的前提下使用恢复路径；`classId` 与 `cpi` 必须同时提供：
 
@@ -49,9 +67,10 @@ python main.py --course-id 课程ID --class-id 班级ID --cpi CPI
 
 ## 输出格式
 
-- JSON：题号、题干、选项、答案和解析状态，便于后续处理。
-- TXT：便于直接阅读。
-- XLSX：题干、A–F 选项、答案和解析状态分列，便于筛选。
+- Qbank（`.qbank.json`，默认）：严格符合 HFUT-QuestionBank 导入 Schema（`$schema`、`questions`、五种题型 `single` / `multiple` / `judgment` / `fill` / `big`、章节 `category` 等），可直接上传导入 Qbank。
+- JSON（`.json`）：原始题号、题干、选项、答案和解析状态，便于后续处理。
+- TXT（`.txt`）：便于直接阅读。
+- XLSX（`.xlsx`）：题干、A–F 选项、答案和解析状态分列，便于筛选。
 
 ## 开发与验证
 

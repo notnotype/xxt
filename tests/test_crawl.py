@@ -73,6 +73,36 @@ class CrawlTests(unittest.TestCase):
             self.assertEqual(("题号", "题目", "A", "B", "C", "D", "E", "F", "答案", "解析状态"), rows[0])
             self.assertEqual((2, "填空题", None, None, None, None, None, None, None, "missing_answer"), rows[2])
 
+    def test_qbank_export_follows_schema_and_tracks_skipped_questions(self):
+        client = CrawlClient()
+        client.get_exam_id = lambda *_args: "exam-1"
+        client._exam_categories["exam-1"] = "导论"
+
+        with tempfile.TemporaryDirectory() as directory:
+            report = client.crawl_course(
+                "course", class_id="class", cpi="cpi", output_dir=directory, formats=("qbank",)
+            )
+
+            output = Path(directory) / "unknown_course(course)-latest.qbank.json"
+            payload = json.loads(output.read_text(encoding="utf8"))
+            self.assertEqual(
+                "https://raw.githubusercontent.com/Junpgle/HFUT-QuestionBank/main/docs/schemas/question-bank.schema.json",
+                payload["$schema"],
+            )
+            self.assertEqual(
+                [
+                    {
+                        "type": "single",
+                        "question": "选择题",
+                        "options": ["答案 A", "答案 B"],
+                        "answer": "A",
+                        "category": "导论",
+                    }
+                ],
+                payload["questions"],
+            )
+            self.assertTrue(any("Qbank 导出已跳过 1 道" in item for item in report.diagnostics))
+
 
 if __name__ == "__main__":
     unittest.main()
