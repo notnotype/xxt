@@ -1,4 +1,6 @@
+import tempfile
 import unittest
+from pathlib import Path
 
 from main import LoginError, SessionExpiredError, XXT
 
@@ -31,6 +33,20 @@ class SessionTests(unittest.TestCase):
 
         with self.assertRaisesRegex(SessionExpiredError, "登录状态已失效"):
             client.get_schools()
+
+    def test_save_and_load_session_round_trip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session_path = Path(directory) / ".xxt_session.json"
+            client = XXT()
+            client.set_cookie("fid=1001; UID=123456")
+            client.save_session(session_path)
+
+            restored = XXT()
+            loaded = restored.load_session(session_path)
+
+            self.assertTrue(loaded)
+            self.assertEqual("1001", restored.client.cookies.get("fid"))
+            self.assertEqual("123456", restored.client.cookies.get("UID"))
 
 
 if __name__ == "__main__":

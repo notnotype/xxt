@@ -1,12 +1,13 @@
 import argparse
 import datetime
 import getpass
+import os
 import re
 import time
 import uuid
 from dataclasses import dataclass, field
 from functools import wraps
-from json import dumps
+from json import dumps, loads
 from pathlib import Path
 from typing import Dict
 from urllib.parse import urlencode
@@ -24,6 +25,13 @@ BLUE = '\033[34m'
 GREEN = '\033[32m'
 RESET = '\033[0m'
 
+QBANK_SCHEMA_URL = 'https://raw.githubusercontent.com/Junpgle/HFUT-QuestionBank/main/docs/schemas/question-bank.schema.json'
+DEFAULT_SESSION_FILE = '.xxt_session.json'
+SUPPORTED_FORMATS = ('qbank', 'json', 'txt', 'xlsx')
+
+_JUDGMENT_TRUE = {'对', '正确', '√', 'true', '1', 'yes', 't'}
+_JUDGMENT_FALSE = {'错', '错误', '×', 'false', '0', 'no', 'f'}
+
 
 @dataclass
 class Question:
@@ -34,6 +42,9 @@ class Question:
     answer: str = ''
     status: str = 'parsed'
     options: dict[str, str] = field(default_factory=dict)
+    question_type: str = ''
+    category: str = ''
+    explanation: str = ''
 
 
 @dataclass
@@ -80,7 +91,8 @@ class QuestionParser:
 
     QUESTION_XPATH = ('//div[contains(concat(" ", normalize-space(@class), " "), " zm_box ") '
                       'and contains(concat(" ", normalize-space(@class), " "), " bgColor ")]')
-    ANSWER_XPATH = '//div[contains(concat(" ", normalize-space(@class), " "), " zr_bg ")]'
+    ANSWER_XPATH = ('//div[contains(concat(" ", normalize-space(@class), " "), " zr_bg ") '
+                    'or contains(concat(" ", normalize-space(@class), " "), " zr_bg1 ")]')
 
     @staticmethod
     def _text(element) -> str:
@@ -88,7 +100,7 @@ class QuestionParser:
 
     @staticmethod
     def _split_options(text: str) -> tuple[str, dict[str, str]]:
-        matches = list(re.finditer(r'(?<![A-Za-z])([A-F])\s*[.、:：]\s*', text))
+        matches = list(re.finditer(r'(?<![A-Za-z])([A-H])\s*[.、:：]\s*', text))
         if not matches:
             return text, {}
         options = {}
@@ -96,6 +108,53 @@ class QuestionParser:
             end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
             options[match.group(1)] = text[match.end():end].strip()
         return text[:matches[0].start()].strip(), options
+
+    @staticmethod
+    def _infer_heading_type(heading_text: str) -> str:
+        if '单选' in heading_text:
+            return 'single'
+        if '多选' in heading_text:
+            return 'multiple'
+        if '判断' in heading_text:
+            return 'judgment'
+        if '填空' in heading_text:
+            return 'fill'
+        if any(keyword in heading_text for keyword in (
+            '简答', '论述', '名词解释', '材料', '计算', '分析', '主观', '问答', '大题'
+        )):
+            return 'big'
+        return ''
+
+    def _extract_question_parts(self, element) -> tuple[str, dict[str, str]]:
+        key_lists = element.xpath('.//ul[contains(concat(" ", normalize-space(@class), " "), " zm_key ")]')
+        if not key_lists:
+            return self._split_options(self._text(element))
+
+        stem_parts = element.xpath(
+            './/text()[not(ancestor::ul['
+            'contains(concat(" ", normalize-space(@class), " "), " zm_key ") '
+            'or contains(concat(" ", normalize-space(@class), " "), " zr_icon ")'
+            '])]'
+        )
+        stem = ''.join(part.strip() for part in stem_parts if part.strip())
+        options: dict[str, str] = {}
+        for item in key_lists[0].xpath('./li'):
+            letter_nodes = item.xpath('.//*[contains(concat(" ", normalize-space(@class), " "), " zletter ")]')
+            if letter_nodes:
+                letter = self._text(letter_nodes[0]).strip().rstrip('.、:：').upper()
+                value_parts = item.xpath(
+                    './/text()[not(ancestor::*[contains(concat(" ", normalize-space(@class), " "), " zletter ")])]'
+                )
+                value = ''.join(part.strip() for part in value_parts if part.strip())
+                if re.fullmatch(r'[A-H]', letter):
+                    options[letter] = value
+                    continue
+            _, fallback_options = self._split_options(self._text(item))
+            options.update(fallback_options)
+
+        if not options:
+            return self._split_options(stem)
+        return stem, options
 
     def parse(self, page: str) -> ParseReport:
         html = HTML(page)
@@ -111,7 +170,11 @@ class QuestionParser:
             )
 
         for index, question_node in enumerate(question_nodes, start=1):
-            stem, options = self._split_options(self._text(question_node))
+            heading_nodes = question_node.xpath(
+                'preceding-sibling::h1[contains(concat(" ", normalize-space(@class), " "), " zm_title ")][1]'
+            )
+            question_type = self._infer_heading_type(self._text(heading_nodes[0])) if heading_nodes else ''
+            stem, options = self._extract_question_parts(question_node)
             if answer_mapping_is_reliable:
                 answer = self._text(answer_nodes[index - 1])
                 status = 'parsed' if answer else 'missing_answer'
@@ -120,7 +183,7 @@ class QuestionParser:
             else:
                 answer = self._text(answer_nodes[index - 1]) if index <= len(answer_nodes) else ''
                 status = 'ambiguous_answer_mapping'
-            questions.append(Question(index, stem, answer, status, options))
+            questions.append(Question(index, stem, answer, status, options, question_type=question_type))
 
         if len(answer_nodes) > len(question_nodes):
             diagnostics.append(
@@ -129,6 +192,124 @@ class QuestionParser:
         if not question_nodes:
             diagnostics.append('未识别到题目节点；页面结构可能已变更或该课程没有可查看的题目')
         return ParseReport(questions, diagnostics)
+
+
+def _strip_question_number(stem: str) -> str:
+    stripped = re.sub(r'^\s*\d+\s*[、.．]\s*', '', stem).strip()
+    return stripped or stem.strip()
+
+
+def _clean_raw_answer(raw_answer: str) -> str:
+    cleaned = re.sub(r'我的答案\s*[：:].*', '', raw_answer, flags=re.S).strip()
+    return re.sub(r'^正确答案\s*[：:]\s*', '', cleaned).strip()
+
+
+def _extract_option_letters(text: str) -> list[str]:
+    letters: list[str] = []
+    for char in text.upper():
+        if 'A' <= char <= 'H' and char not in letters:
+            letters.append(char)
+    return letters
+
+
+def _format_fill_answer(cleaned_answer: str) -> str:
+    pattern = re.compile(
+        r'第[一二三四五六七八九十\d]+空\s*[：:]\s*(.*?)(?=第[一二三四五六七八九十\d]+空\s*[：:]|$)',
+        flags=re.S,
+    )
+    blanks = [match.group(1).strip(' \t\r\n；;') for match in pattern.finditer(cleaned_answer)]
+    blanks = [blank for blank in blanks if blank]
+    if not blanks:
+        return cleaned_answer
+    if len(blanks) == 1:
+        return blanks[0]
+    return '；'.join(f'填空{idx}：{value}' for idx, value in enumerate(blanks, start=1))
+
+
+def to_qbank_question(question: Question) -> dict | None:
+    """Convert a parsed Question into the strict HFUT-QuestionBank JSON schema."""
+    if question.status != 'parsed':
+        return None
+    stem = _strip_question_number(question.stem)
+    cleaned_answer = _clean_raw_answer(question.answer)
+    if not stem or not cleaned_answer:
+        return None
+
+    option_keys = [
+        key for key in sorted(question.options)
+        if key in 'ABCDEFGH' and question.options[key].strip()
+    ]
+    options_list = [question.options[key].strip() for key in option_keys]
+
+    qtype = question.question_type
+    if not qtype:
+        if len(options_list) >= 2:
+            letters = _extract_option_letters(cleaned_answer)
+            qtype = 'multiple' if len(letters) >= 2 else 'single'
+        elif cleaned_answer.lower() in _JUDGMENT_TRUE or cleaned_answer.lower() in _JUDGMENT_FALSE:
+            qtype = 'judgment'
+        elif re.search(r'第[一二三四五六七八九十\d]+空\s*[：:]', cleaned_answer) or re.search(
+            r'(\(\s*\)|（\s*）|_{3,}|\[填空\d*\])', stem
+        ):
+            qtype = 'fill'
+        else:
+            qtype = 'big'
+
+    item: dict = {'type': qtype, 'question': stem}
+    if qtype in ('single', 'multiple'):
+        if not (2 <= len(options_list) <= 8):
+            return None
+        letters = _extract_option_letters(cleaned_answer)
+        if not letters or any(letter not in option_keys for letter in letters):
+            return None
+        key_remap = {key: 'ABCDEFGH'[idx] for idx, key in enumerate(option_keys)}
+        mapped_letters = [key_remap[letter] for letter in letters]
+        if len(mapped_letters) == 1:
+            item['type'] = 'single'
+            item['options'] = options_list
+            item['answer'] = mapped_letters[0]
+        elif 2 <= len(mapped_letters) <= len(options_list):
+            item['type'] = 'multiple'
+            item['options'] = options_list
+            item['answer'] = ''.join(sorted(mapped_letters))
+        else:
+            return None
+    elif qtype == 'judgment':
+        lowered = cleaned_answer.lower()
+        if lowered in _JUDGMENT_TRUE:
+            item['answer'] = True
+        elif lowered in _JUDGMENT_FALSE:
+            item['answer'] = False
+        else:
+            return None
+    elif qtype == 'fill':
+        fill_answer = _format_fill_answer(cleaned_answer)
+        if not fill_answer:
+            return None
+        item['answer'] = fill_answer
+    elif qtype == 'big':
+        item['answer'] = cleaned_answer
+    else:
+        return None
+
+    if question.explanation.strip():
+        item['explanation'] = question.explanation.strip()
+    if question.category.strip():
+        item['category'] = question.category.strip()
+    return item
+
+
+def build_qbank_payload(questions: list[Question]) -> tuple[dict, int]:
+    """Build a Qbank JSON payload and return (payload, skipped_count)."""
+    converted: list[dict] = []
+    skipped = 0
+    for question in questions:
+        qbank_item = to_qbank_question(question)
+        if qbank_item is None:
+            skipped += 1
+        else:
+            converted.append(qbank_item)
+    return {'$schema': QBANK_SCHEMA_URL, 'questions': converted}, skipped
 
 
 class XXTError(RuntimeError):
@@ -169,6 +350,9 @@ class XXT:
         self.proxies = {}
         self.timeout = 15
         self._exam_answer_ids = {}
+        self._exam_categories = {}
+        self._dir_categories = {}
+        self._course_names = {}
 
     def set_proxies(self, proxies: Dict):
         self.proxies = proxies
@@ -208,19 +392,54 @@ class XXT:
               f'?courseId={course_id}&classId={class_id}&cpi={cpi}&dirid={dir_id}&reset=true&protocol_v=1'
         resp = self.get(url)
         resp.raise_for_status()
+        category_match = re.search(
+            r'题库目录\s*[：:]\s*</span>\s*<span[^>]*>\s*([^<]+?)\s*</span>',
+            resp.text,
+            re.I,
+        )
+        category = category_match.group(1).strip() if category_match else ''
+
         result = re.search('examId=(.*?)&', resp.text, re.I)
         if not result:
             raise CourseUnavailableError(
                 f'自测目录 {dir_id} 未返回 examId；题目可能不可用或页面结构已变更'
             )
-        exam_id = result.group(1)
-        answer_result = re.search(r'examAnswerId=([^&"\'\s]+)', resp.text, re.I)
-        if answer_result:
+        exam_id = result.group(1).strip()
+        answer_source = resp.text
+
+        if exam_id == '0':
+            action_match = re.search(r'(/selftest/start-test-action\?[^"\'\s]+)', resp.text)
+            action_path = (
+                action_match.group(1)
+                if action_match
+                else f'/selftest/start-test-action?courseId={course_id}&classId={class_id}'
+                     f'&examId=0&source=0&examAnswerId=0&cpi={cpi}&dirid={dir_id}&isphone=true'
+            )
+            action_resp = self.get(
+                f'https://exm-mayuan-ans.chaoxing.com{action_path}',
+                allow_redirects=False,
+            )
+            action_resp.raise_for_status()
+            location = getattr(action_resp, 'headers', {}).get('Location', '')
+            resolved = re.search(r'(?:tId|examId)=([^&#"\'\s]+)', f'{location}\n{action_resp.text}', re.I)
+            if not resolved or resolved.group(1) in ('', '0'):
+                raise CourseUnavailableError(
+                    f'自测目录 {dir_id} 未生成有效 examId；该目录可能暂无题目或页面结构已变更'
+                )
+            exam_id = resolved.group(1).strip()
+            answer_source = f'{location}\n{action_resp.text}\n{resp.text}'
+
+        answer_result = re.search(r'examAnswerId=([^&"\'\s]+)', answer_source, re.I)
+        if answer_result and answer_result.group(1) not in ('', '0'):
             self._exam_answer_ids[exam_id] = answer_result.group(1)
+        if category:
+            self._exam_categories[exam_id] = category
         return exam_id
 
     def get_answer_url(self, course_id, class_id, cpi, exam_id):
-        answer_id = self._exam_answer_ids.get(exam_id, '301964')
+        answer_id = self._exam_answer_ids.get(exam_id)
+        if not answer_id or answer_id == '0':
+            answer_id = '301964'
         query = urlencode({
             'courseId': course_id,
             'classId': class_id,
@@ -288,7 +507,15 @@ class XXT:
         resp = self.get(url)
         resp.raise_for_status()
         html = HTML(resp.text)
-        test_list = html.xpath('//div[@class="topicList"]/ul[@class="con"]/li/@id')
+        test_list = []
+        for item in html.xpath('//div[@class="topicList"]/ul[@class="con"]/li'):
+            dir_id = item.get('id')
+            if not dir_id:
+                continue
+            test_list.append(dir_id)
+            title = ''.join(text.strip() for text in item.xpath('.//text()') if text.strip())
+            if title:
+                self._dir_categories[dir_id] = title
         return test_list
     
     def login(self, username, password):
@@ -339,13 +566,55 @@ class XXT:
                 continue
             result.append((each['fid'], each['schoolname']))
         return result
-    
+
+    def list_unique_courses(self) -> list[tuple[str, str]]:
+        seen: set[str] = set()
+        courses: list[tuple[str, str]] = []
+        for school_id, _school_name in self.get_schools():
+            for course_id, course_name in self.get_courses(school_id):
+                cid = str(course_id)
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                self._course_names[cid] = course_name
+                courses.append((cid, course_name))
+        return courses
+
+    def save_session(self, path=DEFAULT_SESSION_FILE):
+        cookies = self.client.cookies.get_dict()
+        if not cookies:
+            return
+        session_path = Path(path)
+        session_path.parent.mkdir(parents=True, exist_ok=True)
+        session_path.write_text(dumps(cookies, indent=2, ensure_ascii=False), encoding='utf8')
+        try:
+            os.chmod(session_path, 0o600)
+        except OSError:
+            pass
+
+    def load_session(self, path=DEFAULT_SESSION_FILE) -> bool:
+        session_path = Path(path)
+        if not session_path.is_file():
+            return False
+        try:
+            data = loads(session_path.read_text(encoding='utf8'))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(data, dict) or not data:
+            return False
+        cookies_dict = {str(k): str(v) for k, v in data.items() if k}
+        if not cookies_dict:
+            return False
+        self.client.cookies = cookiejar_from_dict(cookies_dict, self.client.cookies, True)
+        self.default_headers['Cookie'] = '; '.join(f'{k}={v}' for k, v in cookies_dict.items())
+        return True
+
     @staticmethod
     def _safe_filename(value: str) -> str:
         return re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', value).strip() or 'unknown_course'
 
     def _write_exports(self, report: CrawlReport, output_dir, formats):
-        supported_formats = {'json', 'txt', 'xlsx'}
+        supported_formats = set(SUPPORTED_FORMATS)
         formats = {item.lower() for item in formats}
         unsupported = formats - supported_formats
         if unsupported:
@@ -368,6 +637,15 @@ class XXT:
             }
             for question in report.questions
         ]
+
+        if 'qbank' in formats:
+            payload, skipped = build_qbank_payload(report.questions)
+            if skipped:
+                report.diagnostics.append(f'Qbank 导出已跳过 {skipped} 道缺少有效答案或无法映射题型的题目')
+            for suffix in (f'{prefix}-{timestamp}.qbank.json', f'{prefix}-latest.qbank.json'):
+                path = directory / suffix
+                path.write_text(dumps(payload, indent=2, ensure_ascii=False), encoding='utf8')
+                report.output_files.append(path)
 
         if 'json' in formats:
             for suffix in (f'{prefix}-{timestamp}.json', f'{prefix}-latest.json'):
@@ -414,13 +692,15 @@ class XXT:
                 workbook.save(path)
                 report.output_files.append(path)
 
-    def crawl_course(self, course_id, class_id=None, cpi=None, output_dir='out', formats=('json', 'txt')):
-        course_name = 'unknown_course'
-        if not (class_id and cpi):
+    def crawl_course(self, course_id, class_id=None, cpi=None, output_dir='out', formats=('qbank',), course_name=None):
+        cid = str(course_id)
+        resolved_name = course_name or self._course_names.get(cid) or 'unknown_course'
+        if resolved_name == 'unknown_course' and not (class_id and cpi):
             for school_id, _school_name in self.get_schools():
                 for _course_id, _course_name in self.get_courses(school_id):
-                    if _course_id == course_id:
-                        course_name = _course_name
+                    self._course_names[str(_course_id)] = _course_name
+                    if str(_course_id) == cid:
+                        resolved_name = _course_name
 
         class_id, cpi = self.resolve_course_parameters(course_id, class_id, cpi)
 
@@ -434,6 +714,7 @@ class XXT:
             _answer_url = self.get_answer_url(course_id, class_id, cpi, _exam_id)
             parsed = self.get_question_report(_answer_url)
             diagnostics.extend(parsed.diagnostics)
+            category = self._exam_categories.get(_exam_id) or self._dir_categories.get(str(_dir_id), '')
             for question in parsed.questions:
                 questions.append(Question(
                     len(questions) + 1,
@@ -441,29 +722,37 @@ class XXT:
                     question.answer,
                     question.status,
                     question.options,
+                    question_type=question.question_type,
+                    category=question.category or category,
+                    explanation=question.explanation,
                 ))
             logger.info('共 {} 个题目，其中 {} 个待人工检查', len(questions), sum(not item.answer for item in questions))
 
         if not _dir_ids:
             diagnostics.append('课程未返回任何自测目录；该课程可能未开通自测或页面结构已变更')
-        report = CrawlReport(str(course_id), course_name, questions, diagnostics)
+        report = CrawlReport(cid, resolved_name, questions, diagnostics)
         if report.incomplete_questions:
             report.diagnostics.append(f'有 {report.incomplete_questions} 题缺少答案节点，请检查页面结构或题型支持情况')
         self._write_exports(report, output_dir, formats)
         return report
 
+
 def build_argument_parser():
     parser = argparse.ArgumentParser(
         description='导出学习通自测题库；仅支持当前账号可访问且已开通自测的课程。'
     )
-    parser.add_argument('--course-id', help='要导出的自测课程 ID；省略时登录后交互输入')
+    parser.add_argument('--course-id', help='要导出的自测课程 ID；省略时进入交互式选课菜单')
     parser.add_argument('--class-id', help='页面无法自动解析时使用的 classId，必须与 --cpi 同时提供')
     parser.add_argument('--cpi', help='页面无法自动解析时使用的 cpi，必须与 --class-id 同时提供')
-    parser.add_argument('--format', dest='formats', nargs='+', choices=('json', 'txt', 'xlsx'),
-                        default=('json', 'txt'), help='导出格式，默认 json txt')
+    parser.add_argument('--format', dest='formats', nargs='+', choices=SUPPORTED_FORMATS,
+                        default=('qbank',), help='导出格式，默认 qbank（HFUT-QuestionBank Schema）')
     parser.add_argument('--output-dir', default='out', help='导出目录，默认 out')
     parser.add_argument('--list-courses', action='store_true', help='登录后仅列出可访问的自测课程')
-    parser.add_argument('--username', help='登录手机号；省略时交互输入')
+    parser.add_argument('--username', help='登录手机号；省略时优先复用本地登录态或交互输入')
+    parser.add_argument('-i', '--interactive', action='store_true', help='登录后进入交互式选课菜单，可连续导出多门课程')
+    parser.add_argument('--relogin', action='store_true', help='忽略本地缓存的登录状态，强制重新登录')
+    parser.add_argument('--no-session', action='store_true', help='不读取也不保存本地登录状态')
+    parser.add_argument('--session-file', default=DEFAULT_SESSION_FILE, help=f'本地登录态缓存路径，默认 {DEFAULT_SESSION_FILE}')
     return parser
 
 
@@ -482,26 +771,209 @@ def _print_courses(client):
         print('未找到可访问的自测课程。请确认课程已开通自测，或稍后重试。')
 
 
+def _print_numbered_courses(courses: list[tuple[str, str]]):
+    print('以下仅为当前账号可访问、可用于本工具的“自测”课程（已自动去重）：')
+    if not courses:
+        print('未找到可访问的自测课程。请确认课程已开通自测，或稍后重试。')
+        return
+    for index, (course_id, course_name) in enumerate(courses, start=1):
+        print(f'  [{BLUE}{index}{RESET}] {GREEN}{course_name}{RESET} (course_id: {BLUE}{course_id}{RESET})')
+
+
+def parse_course_selection(selection: str, courses: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    text = selection.strip()
+    if not text:
+        raise ValueError('请输入课程序号或课程 ID')
+    if text.lower() in ('a', 'all'):
+        if not courses:
+            raise ValueError('当前没有可选的自测课程')
+        return list(courses)
+
+    by_id = {cid: cname for cid, cname in courses}
+    selected: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(course_pair: tuple[str, str]):
+        if course_pair[0] not in seen:
+            seen.add(course_pair[0])
+            selected.append(course_pair)
+
+    for token in re.split(r'[,，\s]+', text):
+        if not token:
+            continue
+        if re.fullmatch(r'\d+-\d+', token):
+            start, end = (int(part) for part in token.split('-', 1))
+            if start < 1 or end < 1 or start > end or end > len(courses):
+                raise ValueError(f'序号范围无效：{token}')
+            for idx in range(start, end + 1):
+                _add(courses[idx - 1])
+        elif token.isdigit():
+            idx = int(token)
+            if 1 <= idx <= len(courses):
+                _add(courses[idx - 1])
+            elif token in by_id:
+                _add((token, by_id[token]))
+            elif len(token) >= 5:
+                _add((token, 'unknown_course'))
+            else:
+                raise ValueError(f'未找到序号或课程 ID：{token}')
+        elif token in by_id:
+            _add((token, by_id[token]))
+        else:
+            raise ValueError(f'无法识别的选择：{token}')
+
+    if not selected:
+        raise ValueError('未选择任何有效课程')
+    return selected
+
+
+def _print_crawl_report(report: CrawlReport):
+    print(f'导出完成：共 {report.total_questions} 题，完整解析 {report.complete_questions} 题，'
+          f'待人工检查 {report.incomplete_questions} 题。')
+    for diagnostic in report.diagnostics:
+        print(f'{RED}提示：{diagnostic}{RESET}')
+    for path in report.output_files:
+        print(f'输出文件：{path.resolve()}')
+
+
+def _authenticate(client: XXT, args, input_fn=None, getpass_fn=None):
+    input_fn = input_fn or input
+    getpass_fn = getpass_fn or getpass.getpass
+    use_session = not getattr(args, 'no_session', False)
+    should_try_cached = use_session and not getattr(args, 'relogin', False) and not args.username
+    session_file = getattr(args, 'session_file', DEFAULT_SESSION_FILE)
+
+    if should_try_cached and client.load_session(session_file):
+        if args.class_id and args.cpi:
+            return None
+        try:
+            courses = client.list_unique_courses()
+            print('已复用本地登录状态（如需切换账号请使用 --relogin）。')
+            return courses
+        except (SessionExpiredError, requests.RequestException):
+            print('本地登录状态已失效，请重新登录。')
+            client.client.cookies.clear()
+            client.default_headers.pop('Cookie', None)
+
+    username = args.username or input_fn('输入手机号: ')
+    password = getpass_fn('输入密码: ')
+    client.login(username, password)
+    if use_session:
+        client.save_session(session_file)
+    return None
+
+
+def run_interactive_session(
+    client: XXT,
+    formats,
+    output_dir: str,
+    input_fn=input,
+    initial_courses: list[tuple[str, str]] | None = None,
+) -> int:
+    current_formats = list(formats)
+    current_output_dir = str(output_dir)
+    courses = initial_courses if initial_courses is not None else client.list_unique_courses()
+    _print_numbered_courses(courses)
+
+    while True:
+        print(f'\n当前格式: {", ".join(current_formats)} | 输出目录: {current_output_dir}')
+        try:
+            choice = input_fn(
+                '请输入课程序号(支持 1,3 或 1-3 或直接输入 course_id)，'
+                '[a]全部 [f]改格式 [o]改目录 [l]刷新列表 [q]退出: '
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+
+        if not choice:
+            continue
+        lowered = choice.lower()
+        if lowered in ('q', 'quit', 'exit'):
+            return 0
+        if lowered == 'l':
+            try:
+                courses = client.list_unique_courses()
+                _print_numbered_courses(courses)
+            except (XXTError, requests.RequestException) as error:
+                print(f'{RED}刷新课程列表失败：{error}{RESET}')
+            continue
+        if lowered == 'f':
+            try:
+                raw_formats = input_fn(
+                    f'请输入导出格式 (可选 {", ".join(SUPPORTED_FORMATS)}，空格或逗号分隔): '
+                ).strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+            parsed_formats: list[str] = []
+            for token in re.split(r'[,，\s]+', raw_formats):
+                fmt = token.strip().lower()
+                if fmt and fmt not in parsed_formats:
+                    parsed_formats.append(fmt)
+            invalid = [fmt for fmt in parsed_formats if fmt not in SUPPORTED_FORMATS]
+            if not parsed_formats or invalid:
+                print(f'{RED}无效格式，可选值：{", ".join(SUPPORTED_FORMATS)}{RESET}')
+            else:
+                current_formats = parsed_formats
+                print(f'{GREEN}导出格式已更新为：{", ".join(current_formats)}{RESET}')
+            continue
+        if lowered == 'o':
+            try:
+                raw_dir = input_fn('请输入输出目录: ').strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+            if raw_dir:
+                current_output_dir = raw_dir
+                print(f'{GREEN}输出目录已更新为：{current_output_dir}{RESET}')
+            continue
+
+        try:
+            selected = parse_course_selection(choice, courses)
+        except ValueError as error:
+            print(f'{RED}{error}{RESET}')
+            continue
+
+        for course_id, course_name in selected:
+            print(f'\n正在导出：{course_name} ({course_id}) ...')
+            try:
+                report = client.crawl_course(
+                    course_id,
+                    output_dir=current_output_dir,
+                    formats=tuple(current_formats),
+                    course_name=course_name,
+                )
+            except XXTError as error:
+                print(f'{RED}操作失败：{error}{RESET}')
+                continue
+            except requests.RequestException as error:
+                print(f'{RED}网络请求失败：{error}{RESET}')
+                continue
+            _print_crawl_report(report)
+
+
 def main(argv=None):
     args = build_argument_parser().parse_args(argv)
     if bool(args.class_id) != bool(args.cpi):
         build_argument_parser().error('--class-id 和 --cpi 必须同时提供')
 
     client = XXT()
-    username = args.username or input('输入手机号: ')
-    password = getpass.getpass('输入密码: ')
     try:
-        client.login(username, password)
-        if args.list_courses or not (args.class_id and args.cpi):
-            _print_courses(client)
+        cached_courses = _authenticate(client, args)
         if args.list_courses:
+            _print_courses(client)
             return 0
+        if args.interactive or not args.course_id:
+            return run_interactive_session(
+                client,
+                formats=args.formats,
+                output_dir=args.output_dir,
+                initial_courses=cached_courses,
+            )
 
-        course_id = args.course_id or input('请输入课程id(course_id): ').strip()
-        if not course_id:
-            raise CourseUnavailableError('未输入课程 ID。可先使用 --list-courses 查看可导出的自测课程。')
         report = client.crawl_course(
-            course_id,
+            args.course_id,
             class_id=args.class_id,
             cpi=args.cpi,
             output_dir=args.output_dir,
@@ -514,12 +986,7 @@ def main(argv=None):
         print(f'{RED}网络请求失败：{error}{RESET}')
         return 1
 
-    print(f'导出完成：共 {report.total_questions} 题，完整解析 {report.complete_questions} 题，'
-          f'待人工检查 {report.incomplete_questions} 题。')
-    for diagnostic in report.diagnostics:
-        print(f'{RED}提示：{diagnostic}{RESET}')
-    for path in report.output_files:
-        print(f'输出文件：{path.resolve()}')
+    _print_crawl_report(report)
     return 2 if report.incomplete_questions else 0
 
 
