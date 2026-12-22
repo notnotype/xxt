@@ -267,7 +267,8 @@ class ExamPageParser:
     @staticmethod
     def _options(container) -> dict[str, str]:
         options: dict[str, str] = {}
-        for span in container.xpath(f'.//span[{_class_xpath("num_option")}]'):
+        # 单选题选项标记为 num_option，多选题为 num_option_dx
+        for span in container.xpath(f'.//span[{_class_xpath("num_option")} or {_class_xpath("num_option_dx")}]'):
             letter = ''.join(span.itertext()).strip().upper()
             if not re.fullmatch(r'[A-H]', letter):
                 continue
