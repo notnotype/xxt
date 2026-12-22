@@ -10,7 +10,7 @@ from functools import wraps
 from json import dumps, loads
 from pathlib import Path
 from typing import Dict
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 from loguru import logger
@@ -28,6 +28,11 @@ RESET = '\033[0m'
 QBANK_SCHEMA_URL = 'https://raw.githubusercontent.com/Junpgle/HFUT-QuestionBank/main/docs/schemas/question-bank.schema.json'
 DEFAULT_SESSION_FILE = '.xxt_session.json'
 SUPPORTED_FORMATS = ('qbank', 'json', 'txt', 'xlsx')
+EXAM_URL_REQUIRED_PARAMS = ('courseId', 'classId', 'tId', 'id', 'enc', 'cpi')
+NEW_SELFTEST_HINT = (
+    '若该课程在学习通课程页有「自测」入口（新版课程自测），请在浏览器中点「去练习」进入刷题自测、'
+    '把题目答完，然后复制作答页地址栏链接，使用 --exam-url 导出（交互菜单中输入 u）。'
+)
 
 _JUDGMENT_TRUE = {'对', '正确', '√', 'true', '1', 'yes', 't'}
 _JUDGMENT_FALSE = {'错', '错误', '×', 'false', '0', 'no', 'f'}
@@ -194,6 +199,183 @@ class QuestionParser:
         return ParseReport(questions, diagnostics)
 
 
+def _class_xpath(name: str) -> str:
+    return f'contains(concat(" ", normalize-space(@class), " "), " {name} ")'
+
+
+_BLOCK_TAGS = {'p', 'div', 'br', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'ul', 'ol'}
+_EXAM_TYPE_NAMES = {
+    '单选题': 'single',
+    '多选题': 'multiple',
+    '判断题': 'judgment',
+    '填空题': 'fill',
+}
+
+
+def _rich_text(element, skip_classes: frozenset[str] = frozenset()) -> str:
+    """Readable text of an element: block tags become line breaks, spaces inside lines are kept."""
+    parts: list[str] = []
+
+    def walk(node):
+        tag = node.tag if isinstance(node.tag, str) else ''
+        classes = set((node.get('class') or '').split()) if tag else set()
+        skipped = not tag or tag in ('script', 'style') or bool(classes & skip_classes)
+        if not skipped:
+            if tag in _BLOCK_TAGS:
+                parts.append('\n')
+            if node.text:
+                parts.append(node.text)
+            for child in node:
+                walk(child)
+            if tag in _BLOCK_TAGS:
+                parts.append('\n')
+        if node.tail:
+            parts.append(node.tail)
+
+    if element.text:
+        parts.append(element.text)
+    for child in element:
+        walk(child)
+    lines = (re.sub(r'\s+', ' ', line).strip() for line in ''.join(parts).split('\n'))
+    return '\n'.join(line for line in lines if line)
+
+
+class ExamPageParser:
+    """Parse one question page of the new-style course self-test (mooc1 exam-ans, 刷题自测).
+
+    The page only shows the correct answer (``span.yoursanswer``) after the
+    question was answered in the browser; unanswered questions are reported as
+    ``missing_answer`` instead of being guessed.
+    """
+
+    QUESTION_XPATH = f'//div[{_class_xpath("questionLi")}]'
+    SUB_QUESTION_XPATH = f'.//div[{_class_xpath("reading_answer")} or {_class_xpath("filling_answer")}]'
+
+    @staticmethod
+    def exam_title(html) -> str:
+        titles = html.xpath(f'//h2[{_class_xpath("h2_subject")}]')
+        return _rich_text(titles[0]).replace('\n', ' ') if titles else ''
+
+    @staticmethod
+    def question_count(html, page: str) -> int:
+        cards = html.xpath(f'//ul[{_class_xpath("topicNumber_list")}]/li')
+        if cards:
+            return len(cards)
+        match = re.search(r'题量\s*[:：]\s*(\d+)', page)
+        return int(match.group(1)) if match else 0
+
+    @staticmethod
+    def _options(container) -> dict[str, str]:
+        options: dict[str, str] = {}
+        # 单选题选项标记为 num_option，多选题为 num_option_dx
+        for span in container.xpath(f'.//span[{_class_xpath("num_option")} or {_class_xpath("num_option_dx")}]'):
+            letter = ''.join(span.itertext()).strip().upper()
+            if not re.fullmatch(r'[A-H]', letter):
+                continue
+            values = span.getparent().xpath(f'.//div[{_class_xpath("answer_p")}]')
+            options[letter] = _rich_text(values[0]) if values else ''
+        return options
+
+    @staticmethod
+    def _answer(span) -> str:
+        data = (span.get('data') or '').strip().lower()
+        if data == 'true':
+            return '对'
+        if data == 'false':
+            return '错'
+        return _rich_text(span).replace('\n', ' ')
+
+    @staticmethod
+    def _explanation(scope) -> str:
+        nodes = scope.xpath(
+            f'.//div[{_class_xpath("status2")}][span[{_class_xpath("analysis_answer")} and contains(., "答案解析")]]'
+            f'/span[{_class_xpath("status3")}]'
+        )
+        return _rich_text(nodes[0]) if nodes else ''
+
+    @staticmethod
+    def _type_from_name(name: str) -> str:
+        for key, value in _EXAM_TYPE_NAMES.items():
+            if key in name:
+                return value
+        return QuestionParser._infer_heading_type(name)
+
+    def parse(self, page: str, category: str = '') -> ParseReport:
+        html = HTML(page)
+        nodes = html.xpath(self.QUESTION_XPATH)
+        if not nodes:
+            return ParseReport([], ['作答页中未识别到题目节点；链接可能已失效或页面结构已变更'])
+        node = nodes[0]
+        diagnostics: list[str] = []
+
+        headings = node.xpath(f'.//h3[{_class_xpath("mark_name")}]')
+        raw_stem = _rich_text(headings[0], frozenset({'colorShallow'})) if headings else ''
+        number_match = re.match(r'\s*(\d+)\s*[.、．]\s*', raw_stem)
+        number = int(number_match.group(1)) if number_match else 0
+        stem = raw_stem[number_match.end():].strip() if number_match else raw_stem.strip()
+
+        type_names = node.xpath('.//input[starts-with(@id, "typeName")]/@value')
+        type_name = type_names[0].strip() if type_names else ''
+        if not type_name and headings:
+            type_name = ''.join(headings[0].xpath(f'.//span[{_class_xpath("colorShallow")}]//text()'))
+        answers = [self._answer(span) for span in node.xpath(f'.//span[{_class_xpath("yoursanswer")}]')]
+
+        sub_nodes = node.xpath(self.SUB_QUESTION_XPATH)
+        if not sub_nodes:
+            answer = answers[0] if answers else ''
+            status = 'parsed' if answer else 'missing_answer'
+            if not answer:
+                diagnostics.append(f'第 {number} 题尚未作答，页面不显示正确答案')
+            answer_areas = node.xpath(f'.//div[{_class_xpath("stem_answer")}]')
+            options = self._options(answer_areas[0]) if answer_areas else {}
+            question_type = self._type_from_name(type_name)
+            if question_type == 'judgment':
+                options = {}
+            return ParseReport([Question(
+                number, stem, answer, status, options,
+                question_type=question_type,
+                category=category,
+                explanation=self._explanation(node),
+            )], diagnostics)
+
+        # Composite question (完形填空 / 阅读理解): one Question per blank or sub-question.
+        mapping_is_reliable = len(answers) == len(sub_nodes)
+        if answers and not mapping_is_reliable:
+            diagnostics.append(
+                f'第 {number} 题有 {len(sub_nodes)} 个小题但只有 {len(answers)} 个答案；答案对应关系不可靠'
+            )
+        elif not answers:
+            diagnostics.append(f'第 {number} 题尚未作答，页面不显示正确答案')
+        questions: list[Question] = []
+        for index, sub_node in enumerate(sub_nodes, start=1):
+            titles = sub_node.xpath(f'.//div[{_class_xpath("reader_answer_tit")}]')
+            if titles:
+                label = _rich_text(titles[0], frozenset({'read_type'})).replace('\n', ' ')
+                sub_type_name = ''.join(titles[0].xpath(f'.//span[{_class_xpath("read_type")}]//text()'))
+            else:
+                blank_numbers = sub_node.xpath(f'.//span[{_class_xpath("filling_num")}]//text()')
+                label = f'第{"".join(blank_numbers).strip() or f"({index})"}空'
+                sub_type_name = ''
+            sub_type = self._type_from_name(sub_type_name) if sub_type_name else 'single'
+            if mapping_is_reliable:
+                answer, status = answers[index - 1], 'parsed'
+            elif answers:
+                answer = answers[index - 1] if index <= len(answers) else ''
+                status = 'ambiguous_answer_mapping'
+            else:
+                answer, status = '', 'missing_answer'
+            questions.append(Question(
+                number,
+                f'{stem}\n{label}' if stem else label,
+                answer,
+                status,
+                self._options(sub_node),
+                question_type=sub_type if sub_type in ('single', 'multiple') else 'single',
+                category=category,
+            ))
+        return ParseReport(questions, diagnostics)
+
+
 def _strip_question_number(stem: str) -> str:
     stripped = re.sub(r'^\s*\d+\s*[、.．]\s*', '', stem).strip()
     return stripped or stem.strip()
@@ -349,6 +531,7 @@ class XXT:
         self.client = Session()
         self.proxies = {}
         self.timeout = 15
+        self.page_delay = 0.2
         self._exam_answer_ids = {}
         self._exam_categories = {}
         self._dir_categories = {}
@@ -495,9 +678,10 @@ class XXT:
         if not class_ids or not cpis:
             page_text = ''.join(html.xpath('//text()')).strip()
             detail = f' 页面提示：{page_text[:120]}' if page_text else ''
+            hint = f' {NEW_SELFTEST_HINT}' if '不允许自测' in page_text else ''
             raise CourseUnavailableError(
                 f'课程 {course_id} 未提供自测参数（classId/cpi）。'
-                f'该课程可能未开通自测或页面结构已变更。{detail}'
+                f'该课程可能未开通自测或页面结构已变更。{detail}{hint}'
             )
         return class_ids[0], cpis[0]
 
@@ -656,9 +840,17 @@ class XXT:
         if 'txt' in formats:
             text = ''
             for question in report.questions:
-                stem = re.sub(r'([a-zA-Z])\.', r'\n\1: ', question.stem)
-                stem = re.sub(r'[0-9]*、', '', stem)
+                if question.options:
+                    stem = '\n'.join(
+                        [question.stem.strip()]
+                        + [f'{key}: {value}' for key, value in sorted(question.options.items())]
+                    )
+                else:
+                    stem = re.sub(r'([a-zA-Z])\.', r'\n\1: ', question.stem)
+                    stem = re.sub(r'[0-9]*、', '', stem)
                 answer = question.answer.replace('正确答案：', '正确答案: ').replace('我的答案：', '')
+                if answer and '正确答案' not in answer:
+                    answer = f'正确答案: {answer}'
                 if question.status != 'parsed':
                     answer = f'[解析状态: {question.status}] {answer}'.strip()
                 text += f'{stem}\n{answer}\n\n'
@@ -736,6 +928,96 @@ class XXT:
         self._write_exports(report, output_dir, formats)
         return report
 
+    @staticmethod
+    def parse_exam_url(exam_url: str) -> tuple[str, dict[str, str]]:
+        """Split a browser self-test answer page link into (endpoint, query parameters)."""
+        parts = urlsplit((exam_url or '').strip())
+        host = parts.netloc.lower()
+        if parts.scheme not in ('http', 'https') or not (host == 'chaoxing.com' or host.endswith('.chaoxing.com')) \
+                or not parts.path.endswith('/reVersionTestStartNew'):
+            raise ExportError(
+                '链接不是新版自测作答页；请在浏览器进入自测并打开任意一题后，'
+                '复制地址栏中包含 reVersionTestStartNew 的完整链接'
+            )
+        params = dict(parse_qsl(parts.query, keep_blank_values=True))
+        missing = [key for key in EXAM_URL_REQUIRED_PARAMS if not params.get(key)]
+        if missing:
+            raise ExportError(f'自测作答页链接缺少参数：{", ".join(missing)}；请复制完整的地址栏链接')
+        return urlunsplit(('https', parts.netloc, parts.path, '', '')), params
+
+    def crawl_exam_url(self, exam_url, output_dir='out', formats=('qbank',), course_name=None):
+        """Export a new-style course self-test (刷题自测) from a browser answer page link.
+
+        Only GET requests are made: nothing is answered or submitted. The page
+        reveals a question's correct answer only after it was answered in the
+        browser, so unanswered questions are reported as ``missing_answer``.
+        """
+        endpoint, params = self.parse_exam_url(exam_url)
+        parser = ExamPageParser()
+
+        def fetch(start: int) -> str:
+            resp = self.get(endpoint, params={**params, 'start': str(start)})
+            resp.raise_for_status()
+            return resp.text
+
+        first_page = fetch(0)
+        first_html = HTML(first_page)
+        if not first_html.xpath(ExamPageParser.QUESTION_XPATH):
+            page_text = re.sub(r'\s+', ' ', ''.join(first_html.xpath('//body//text()[not(ancestor::script)]'))).strip()
+            detail = f'（页面提示：{page_text[:60]}）' if page_text else ''
+            raise SessionExpiredError(
+                f'无法打开自测作答页{detail}。链接可能已失效或登录状态与浏览器账号不一致：'
+                '请在浏览器重新进入该自测，复制新的地址栏链接后重试'
+            )
+
+        title = parser.exam_title(first_html)
+        total = parser.question_count(first_html, first_page)
+        if total <= 0:
+            raise CourseUnavailableError('无法从作答页识别题量；页面结构可能已变更')
+        cid = str(params['courseId'])
+        resolved_name = course_name or self._course_names.get(cid) or title or 'unknown_course'
+        if course_name and title and title not in course_name:
+            resolved_name = f'{course_name}-{title}'
+
+        questions: list[Question] = []
+        diagnostics: list[str] = []
+        unanswered = 0
+        for start in range(total):
+            if start:
+                if self.page_delay:
+                    time.sleep(self.page_delay)
+                try:
+                    page = fetch(start)
+                except requests.RequestException as error:
+                    diagnostics.append(f'第 {start + 1} 题页面请求失败：{error}')
+                    questions.append(Question(len(questions) + 1, '', '', 'unreadable_page', category=title))
+                    continue
+            else:
+                page = first_page
+            parsed = parser.parse(page, category=title)
+            if not parsed.questions:
+                diagnostics.append(f'第 {start + 1} 题页面无法解析')
+                questions.append(Question(len(questions) + 1, '', '', 'unreadable_page', category=title))
+                continue
+            for message in parsed.diagnostics:
+                if '尚未作答' in message:
+                    unanswered += 1
+                else:
+                    diagnostics.append(message)
+            for question in parsed.questions:
+                question.number = len(questions) + 1
+                questions.append(question)
+            logger.info('已读取第 {}/{} 题', start + 1, total)
+
+        if unanswered:
+            diagnostics.append(
+                f'有 {unanswered} 道题尚未在浏览器中作答，页面不显示正确答案；'
+                '请在刷题自测中答完这些题后重新导出'
+            )
+        report = CrawlReport(cid, resolved_name, questions, diagnostics)
+        self._write_exports(report, output_dir, formats)
+        return report
+
 
 def build_argument_parser():
     parser = argparse.ArgumentParser(
@@ -744,6 +1026,8 @@ def build_argument_parser():
     parser.add_argument('--course-id', help='要导出的自测课程 ID；省略时进入交互式选课菜单')
     parser.add_argument('--class-id', help='页面无法自动解析时使用的 classId，必须与 --cpi 同时提供')
     parser.add_argument('--cpi', help='页面无法自动解析时使用的 cpi，必须与 --class-id 同时提供')
+    parser.add_argument('--exam-url', help='新版课程自测（刷题自测）作答页的浏览器地址栏链接；只读取已作答题目的正确答案')
+    parser.add_argument('--course-name', help='配合 --exam-url 使用的课程名称，用于输出文件名')
     parser.add_argument('--format', dest='formats', nargs='+', choices=SUPPORTED_FORMATS,
                         default=('qbank',), help='导出格式，默认 qbank（HFUT-QuestionBank Schema）')
     parser.add_argument('--output-dir', default='out', help='导出目录，默认 out')
@@ -880,7 +1164,7 @@ def run_interactive_session(
         try:
             choice = input_fn(
                 '请输入课程序号(支持 1,3 或 1-3 或直接输入 course_id)，'
-                '[a]全部 [f]改格式 [o]改目录 [l]刷新列表 [q]退出: '
+                '[a]全部 [u]新版自测链接 [f]改格式 [o]改目录 [l]刷新列表 [q]退出: '
             ).strip()
         except (EOFError, KeyboardInterrupt):
             print()
@@ -928,6 +1212,31 @@ def run_interactive_session(
                 current_output_dir = raw_dir
                 print(f'{GREEN}输出目录已更新为：{current_output_dir}{RESET}')
             continue
+        if lowered == 'u':
+            try:
+                exam_url = input_fn(
+                    '请粘贴新版自测作答页链接（浏览器进入刷题自测并答完题后，复制地址栏）: '
+                ).strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+            if not exam_url:
+                continue
+            print('\n正在导出新版自测 ...')
+            try:
+                report = client.crawl_exam_url(
+                    exam_url,
+                    output_dir=current_output_dir,
+                    formats=tuple(current_formats),
+                )
+            except XXTError as error:
+                print(f'{RED}操作失败：{error}{RESET}')
+                continue
+            except requests.RequestException as error:
+                print(f'{RED}网络请求失败：{error}{RESET}')
+                continue
+            _print_crawl_report(report)
+            continue
 
         try:
             selected = parse_course_selection(choice, courses)
@@ -964,21 +1273,28 @@ def main(argv=None):
         if args.list_courses:
             _print_courses(client)
             return 0
-        if args.interactive or not args.course_id:
+        if args.exam_url:
+            report = client.crawl_exam_url(
+                args.exam_url,
+                output_dir=args.output_dir,
+                formats=args.formats,
+                course_name=args.course_name,
+            )
+        elif args.interactive or not args.course_id:
             return run_interactive_session(
                 client,
                 formats=args.formats,
                 output_dir=args.output_dir,
                 initial_courses=cached_courses,
             )
-
-        report = client.crawl_course(
-            args.course_id,
-            class_id=args.class_id,
-            cpi=args.cpi,
-            output_dir=args.output_dir,
-            formats=args.formats,
-        )
+        else:
+            report = client.crawl_course(
+                args.course_id,
+                class_id=args.class_id,
+                cpi=args.cpi,
+                output_dir=args.output_dir,
+                formats=args.formats,
+            )
     except XXTError as error:
         print(f'{RED}操作失败：{error}{RESET}')
         return 1
