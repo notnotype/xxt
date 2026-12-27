@@ -150,7 +150,11 @@ def build_docx(report):
             answer = clean_raw_answer(question.answer)
             if not answer or question.status not in ('parsed', 'incomplete_content'):
                 continue
-            if question.status == 'incomplete_content' and not question.image_urls:
+            if question.status == 'incomplete_content' and (
+                not question.image_urls
+                or not question.stem
+                or any(not value for value in question.options.values())
+            ):
                 continue
             fields = dict(question.options, stem=question.stem, answer=answer, explanation=question.explanation)
             pictures = {}
