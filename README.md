@@ -7,7 +7,7 @@
 需要 Python 3.10 或更高版本：
 
 ```shell
-git clone https://github.com/liuwanwan1/xxt.git
+git clone https://github.com/notnotype/xxt.git
 cd xxt
 python -m pip install -r requirements.txt
 ```
