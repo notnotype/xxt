@@ -3,3 +3,5 @@ requests~=2.25.1
 loguru~=0.5.3
 pycryptodome
 openpyxl~=3.1
+python-docx>=1.1,<2
+Pillow>=10

@@ -20,6 +20,12 @@ from requests.cookies import cookiejar_from_dict
 from Crypto.Cipher import DES
 from Crypto.Util.Padding import pad
 
+from models import (
+    CourseUnavailableError, ExportError, LoginError, Question, SessionExpiredError,
+    XXTError, clean_raw_answer, infer_heading_type,
+)
+from regular import CourseReviews, RegularCourses
+
 RED = '\033[31m'
 BLUE = '\033[34m'
 GREEN = '\033[32m'
@@ -27,24 +33,11 @@ RESET = '\033[0m'
 
 QBANK_SCHEMA_URL = 'https://raw.githubusercontent.com/Junpgle/HFUT-QuestionBank/main/docs/schemas/question-bank.schema.json'
 DEFAULT_SESSION_FILE = '.xxt_session.json'
-SUPPORTED_FORMATS = ('qbank', 'json', 'txt', 'xlsx')
+SUPPORTED_FORMATS = ('docx', 'qbank', 'json', 'txt', 'xlsx')
+DEFAULT_FORMATS = ('docx',)
 
 _JUDGMENT_TRUE = {'对', '正确', '√', 'true', '1', 'yes', 't'}
 _JUDGMENT_FALSE = {'错', '错误', '×', 'false', '0', 'no', 'f'}
-
-
-@dataclass
-class Question:
-    """A single question extracted from a self-test answer page."""
-
-    number: int
-    stem: str
-    answer: str = ''
-    status: str = 'parsed'
-    options: dict[str, str] = field(default_factory=dict)
-    question_type: str = ''
-    category: str = ''
-    explanation: str = ''
 
 
 @dataclass
@@ -72,6 +65,8 @@ class CrawlReport:
     questions: list[Question]
     diagnostics: list[str] = field(default_factory=list)
     output_files: list[Path] = field(default_factory=list)
+    source_counts: dict[str, int] = field(default_factory=dict)
+    word_count: int | None = None
 
     @property
     def total_questions(self) -> int:
@@ -108,22 +103,6 @@ class QuestionParser:
             end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
             options[match.group(1)] = text[match.end():end].strip()
         return text[:matches[0].start()].strip(), options
-
-    @staticmethod
-    def _infer_heading_type(heading_text: str) -> str:
-        if '单选' in heading_text:
-            return 'single'
-        if '多选' in heading_text:
-            return 'multiple'
-        if '判断' in heading_text:
-            return 'judgment'
-        if '填空' in heading_text:
-            return 'fill'
-        if any(keyword in heading_text for keyword in (
-            '简答', '论述', '名词解释', '材料', '计算', '分析', '主观', '问答', '大题'
-        )):
-            return 'big'
-        return ''
 
     def _extract_question_parts(self, element) -> tuple[str, dict[str, str]]:
         key_lists = element.xpath('.//ul[contains(concat(" ", normalize-space(@class), " "), " zm_key ")]')
@@ -173,7 +152,7 @@ class QuestionParser:
             heading_nodes = question_node.xpath(
                 'preceding-sibling::h1[contains(concat(" ", normalize-space(@class), " "), " zm_title ")][1]'
             )
-            question_type = self._infer_heading_type(self._text(heading_nodes[0])) if heading_nodes else ''
+            question_type = infer_heading_type(self._text(heading_nodes[0])) if heading_nodes else ''
             stem, options = self._extract_question_parts(question_node)
             if answer_mapping_is_reliable:
                 answer = self._text(answer_nodes[index - 1])
@@ -197,11 +176,6 @@ class QuestionParser:
 def _strip_question_number(stem: str) -> str:
     stripped = re.sub(r'^\s*\d+\s*[、.．]\s*', '', stem).strip()
     return stripped or stem.strip()
-
-
-def _clean_raw_answer(raw_answer: str) -> str:
-    cleaned = re.sub(r'我的答案\s*[：:].*', '', raw_answer, flags=re.S).strip()
-    return re.sub(r'^正确答案\s*[：:]\s*', '', cleaned).strip()
 
 
 def _extract_option_letters(text: str) -> list[str]:
@@ -231,7 +205,7 @@ def to_qbank_question(question: Question) -> dict | None:
     if question.status != 'parsed':
         return None
     stem = _strip_question_number(question.stem)
-    cleaned_answer = _clean_raw_answer(question.answer)
+    cleaned_answer = clean_raw_answer(question.answer)
     if not stem or not cleaned_answer:
         return None
 
@@ -310,26 +284,6 @@ def build_qbank_payload(questions: list[Question]) -> tuple[dict, int]:
         else:
             converted.append(qbank_item)
     return {'$schema': QBANK_SCHEMA_URL, 'questions': converted}, skipped
-
-
-class XXTError(RuntimeError):
-    """Base error for failures a command-line user can act on."""
-
-
-class CourseUnavailableError(XXTError):
-    """The selected course does not expose a compatible self-test page."""
-
-
-class LoginError(XXTError):
-    """Authentication failed or returned an unsupported response."""
-
-
-class SessionExpiredError(XXTError):
-    """A request requires a fresh authenticated session."""
-
-
-class ExportError(XXTError):
-    """An export configuration or file cannot be produced."""
 
 
 def get_time(length=10):
@@ -463,7 +417,6 @@ class XXT:
         return [(question.stem, question.answer) for question in report.questions]
 
     def get_courses(self, fid=None):
-        # new api https://mobile3.chaoxing.com/newmobile/getUserApps?fid=137737&isMergerMks=true&uid=109255777
         fid = fid or self.client.cookies.get('fid', None)
         if not fid:
             raise SessionExpiredError('登录状态已失效（Cookie 中缺少 fid），请重新登录')
@@ -614,6 +567,7 @@ class XXT:
         return re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', value).strip() or 'unknown_course'
 
     def _write_exports(self, report: CrawlReport, output_dir, formats):
+        regular = bool(report.source_counts)
         supported_formats = set(SUPPORTED_FORMATS)
         formats = {item.lower() for item in formats}
         unsupported = formats - supported_formats
@@ -637,15 +591,36 @@ class XXT:
             }
             for question in report.questions
         ]
+        if regular:
+            for record, question in zip(records, report.questions):
+                record.update(category=question.category, question_type=question.question_type,
+                              my_answer=question.my_answer, explanation=question.explanation)
+
+        if 'docx' in formats:
+            try:
+                from word_export import build_docx
+            except ImportError as error:
+                raise ExportError('导出 Word 需要安装依赖，请执行 python -m pip install -r requirements.txt') from error
+            document, report.word_count = build_docx(report)
+            if document:
+                for suffix in (f'{prefix}-{timestamp}.docx', f'{prefix}-latest.docx'):
+                    path = directory / suffix
+                    path.write_bytes(document)
+                    report.output_files.append(path)
+            else:
+                report.diagnostics.append('没有可写入 Word 的带答案题目，本次未生成 Word 文件')
 
         if 'qbank' in formats:
             payload, skipped = build_qbank_payload(report.questions)
             if skipped:
                 report.diagnostics.append(f'Qbank 导出已跳过 {skipped} 道缺少有效答案或无法映射题型的题目')
-            for suffix in (f'{prefix}-{timestamp}.qbank.json', f'{prefix}-latest.qbank.json'):
-                path = directory / suffix
-                path.write_text(dumps(payload, indent=2, ensure_ascii=False), encoding='utf8')
-                report.output_files.append(path)
+            if regular and not payload['questions']:
+                report.diagnostics.append('没有可写入 Qbank 的题目，可用 --format json 查看原始记录')
+            else:
+                for suffix in (f'{prefix}-{timestamp}.qbank.json', f'{prefix}-latest.qbank.json'):
+                    path = directory / suffix
+                    path.write_text(dumps(payload, indent=2, ensure_ascii=False), encoding='utf8')
+                    report.output_files.append(path)
 
         if 'json' in formats:
             for suffix in (f'{prefix}-{timestamp}.json', f'{prefix}-latest.json'):
@@ -656,6 +631,13 @@ class XXT:
         if 'txt' in formats:
             text = ''
             for question in report.questions:
+                if regular:
+                    lines = [question.category, f'{question.number}. {question.stem}']
+                    lines.extend(f'{key}. {value}' for key, value in question.options.items())
+                    lines.extend([f'参考答案：{question.answer}', f'我的答案：{question.my_answer}',
+                                  f'解析：{question.explanation}', f'解析状态：{question.status}'])
+                    text += '\n'.join(lines) + '\n\n'
+                    continue
                 stem = re.sub(r'([a-zA-Z])\.', r'\n\1: ', question.stem)
                 stem = re.sub(r'[0-9]*、', '', stem)
                 answer = question.answer.replace('正确答案：', '正确答案: ').replace('我的答案：', '')
@@ -675,24 +657,32 @@ class XXT:
             workbook = Workbook()
             sheet = workbook.active
             sheet.title = '题库'
-            sheet.append(['题号', '题目', 'A', 'B', 'C', 'D', 'E', 'F', '答案', '解析状态'])
+            options = list('ABCDEF')
+            extra = []
+            if regular:
+                options = sorted(set(options).union(*(q.options for q in report.questions)))
+                extra = ['来源', '题型', '我的答案', '解析']
+            sheet.append(['题号', '题目', *options, '答案', '解析状态', *extra])
             for row in records:
-                sheet.append([
-                    row['number'], row['question'],
-                    *(row['options'].get(option) for option in ('A', 'B', 'C', 'D', 'E', 'F')),
-                    row['answer'], row['status'],
-                ])
-            for column, width in {
-                'A': 8, 'B': 45, 'C': 25, 'D': 25, 'E': 25, 'F': 25,
-                'G': 25, 'H': 25, 'I': 35, 'J': 18,
-            }.items():
-                sheet.column_dimensions[column].width = width
+                values = [row['number'], row['question'], *(row['options'].get(option) for option in options),
+                          row['answer'], row['status']]
+                if regular:
+                    values.extend([row['category'], row['question_type'], row['my_answer'], row['explanation']])
+                sheet.append(values)
+            if regular:
+                for cells in sheet.iter_rows(min_row=2):
+                    for cell in cells:
+                        if cell.data_type == 'f':
+                            cell.data_type = 's'
+            widths = {'题号': 8, '题目': 45, '答案': 35, '解析状态': 18, '来源': 35, '解析': 45}
+            for cell in sheet[1]:
+                sheet.column_dimensions[cell.column_letter].width = widths.get(cell.value, 25)
             for suffix in (f'{prefix}-{timestamp}.xlsx', f'{prefix}-latest.xlsx'):
                 path = directory / suffix
                 workbook.save(path)
                 report.output_files.append(path)
 
-    def crawl_course(self, course_id, class_id=None, cpi=None, output_dir='out', formats=('qbank',), course_name=None):
+    def crawl_course(self, course_id, class_id=None, cpi=None, output_dir='out', formats=DEFAULT_FORMATS, course_name=None):
         cid = str(course_id)
         resolved_name = course_name or self._course_names.get(cid) or 'unknown_course'
         if resolved_name == 'unknown_course' and not (class_id and cpi):
@@ -737,17 +727,42 @@ class XXT:
         return report
 
 
+class RegularXXT(XXT):
+    def __init__(self):
+        super().__init__()
+        self.catalog = RegularCourses(self)
+
+    def list_unique_courses(self):
+        return self.catalog.list_courses()
+
+    def crawl_course(self, course_id, class_id=None, cpi=None, output_dir='out',
+                     formats=DEFAULT_FORMATS, course_name=None):
+        course = self.catalog.resolve(str(course_id))
+        reviews = CourseReviews(self, course)
+        questions = reviews.collect()
+        report = CrawlReport(course.key, course.label, questions, reviews.diagnostics, source_counts=reviews.counts)
+        if not questions:
+            report.diagnostics.append('未找到可导出的回顾题目，本次未生成文件')
+            for other in self.catalog.courses.values():
+                if other.name == course.name and other.key != course.key:
+                    report.diagnostics.append(f'另有同名课程 {other.label}，请核对班级，可输入 {other.key}')
+            return report
+        self._write_exports(report, output_dir, formats)
+        return report
+
+
 def build_argument_parser():
     parser = argparse.ArgumentParser(
-        description='导出学习通自测题库；仅支持当前账号可访问且已开通自测的课程。'
+        description='导出学习通自测题库，或用 --regular 导出普通课程的回顾题目。'
     )
-    parser.add_argument('--course-id', help='要导出的自测课程 ID；省略时进入交互式选课菜单')
+    parser.add_argument('--regular', action='store_true', help='普通课程模式，读取章节测验、已完成作业和已结束考试')
+    parser.add_argument('--course-id', help='课程 ID，普通课程支持 课程ID:班级ID，省略时进入选课菜单')
     parser.add_argument('--class-id', help='页面无法自动解析时使用的 classId，必须与 --cpi 同时提供')
     parser.add_argument('--cpi', help='页面无法自动解析时使用的 cpi，必须与 --class-id 同时提供')
     parser.add_argument('--format', dest='formats', nargs='+', choices=SUPPORTED_FORMATS,
-                        default=('qbank',), help='导出格式，默认 qbank（HFUT-QuestionBank Schema）')
+                        default=DEFAULT_FORMATS, help='默认导出带正确答案的 Word 题库（docx）')
     parser.add_argument('--output-dir', default='out', help='导出目录，默认 out')
-    parser.add_argument('--list-courses', action='store_true', help='登录后仅列出可访问的自测课程')
+    parser.add_argument('--list-courses', action='store_true', help='登录后仅列出当前模式的课程')
     parser.add_argument('--username', help='登录手机号；省略时优先复用本地登录态或交互输入')
     parser.add_argument('-i', '--interactive', action='store_true', help='登录后进入交互式选课菜单，可连续导出多门课程')
     parser.add_argument('--relogin', action='store_true', help='忽略本地缓存的登录状态，强制重新登录')
@@ -771,22 +786,25 @@ def _print_courses(client):
         print('未找到可访问的自测课程。请确认课程已开通自测，或稍后重试。')
 
 
-def _print_numbered_courses(courses: list[tuple[str, str]]):
-    print('以下仅为当前账号可访问、可用于本工具的“自测”课程（已自动去重）：')
+def _print_numbered_courses(courses: list[tuple[str, str]], regular=False):
+    if regular:
+        print('普通课程（课程ID:班级ID），可导出的题目取决于各课程开放的回顾内容。')
+    else:
+        print('当前为自测课程列表，导出普通课程请使用 --regular。')
     if not courses:
-        print('未找到可访问的自测课程。请确认课程已开通自测，或稍后重试。')
+        print('未找到可访问的课程。')
         return
     for index, (course_id, course_name) in enumerate(courses, start=1):
         print(f'  [{BLUE}{index}{RESET}] {GREEN}{course_name}{RESET} (course_id: {BLUE}{course_id}{RESET})')
 
 
 def parse_course_selection(selection: str, courses: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    text = selection.strip()
+    text = re.sub(r'\s*[:：]\s*', ':', selection.strip())
     if not text:
         raise ValueError('请输入课程序号或课程 ID')
     if text.lower() in ('a', 'all'):
         if not courses:
-            raise ValueError('当前没有可选的自测课程')
+            raise ValueError('当前没有可选的课程')
         return list(courses)
 
     by_id = {cid: cname for cid, cname in courses}
@@ -828,8 +846,13 @@ def parse_course_selection(selection: str, courses: list[tuple[str, str]]) -> li
 
 
 def _print_crawl_report(report: CrawlReport):
-    print(f'导出完成：共 {report.total_questions} 题，完整解析 {report.complete_questions} 题，'
-          f'待人工检查 {report.incomplete_questions} 题。')
+    if report.source_counts:
+        print('，'.join(f'{name} {count} 题' for name, count in report.source_counts.items()))
+    if report.word_count is not None:
+        print(f'共读取 {report.total_questions} 题，Word 收录 {report.word_count} 道带答案的题。')
+    elif report.total_questions:
+        print(f'导出完成：共 {report.total_questions} 题，完整解析 {report.complete_questions} 题，'
+              f'待人工检查 {report.incomplete_questions} 题。')
     for diagnostic in report.diagnostics:
         print(f'{RED}提示：{diagnostic}{RESET}')
     for path in report.output_files:
@@ -873,7 +896,7 @@ def run_interactive_session(
     current_formats = list(formats)
     current_output_dir = str(output_dir)
     courses = initial_courses if initial_courses is not None else client.list_unique_courses()
-    _print_numbered_courses(courses)
+    _print_numbered_courses(courses, isinstance(client, RegularXXT))
 
     while True:
         print(f'\n当前格式: {", ".join(current_formats)} | 输出目录: {current_output_dir}')
@@ -894,7 +917,7 @@ def run_interactive_session(
         if lowered == 'l':
             try:
                 courses = client.list_unique_courses()
-                _print_numbered_courses(courses)
+                _print_numbered_courses(courses, isinstance(client, RegularXXT))
             except (XXTError, requests.RequestException) as error:
                 print(f'{RED}刷新课程列表失败：{error}{RESET}')
             continue
@@ -958,11 +981,17 @@ def main(argv=None):
     if bool(args.class_id) != bool(args.cpi):
         build_argument_parser().error('--class-id 和 --cpi 必须同时提供')
 
-    client = XXT()
+    if args.regular and args.class_id:
+        build_argument_parser().error('普通课程请用 --course-id 课程ID:班级ID 选班，--class-id 和 --cpi 仅用于自测')
+    client = RegularXXT() if args.regular else XXT()
     try:
         cached_courses = _authenticate(client, args)
         if args.list_courses:
-            _print_courses(client)
+            if args.regular:
+                courses = cached_courses if cached_courses is not None else client.list_unique_courses()
+                _print_numbered_courses(courses, regular=True)
+            else:
+                _print_courses(client)
             return 0
         if args.interactive or not args.course_id:
             return run_interactive_session(
@@ -987,7 +1016,9 @@ def main(argv=None):
         return 1
 
     _print_crawl_report(report)
-    return 2 if report.incomplete_questions else 0
+    if report.word_count is not None and set(args.formats) == {'docx'}:
+        return 0 if report.word_count and report.word_count == report.total_questions else 2
+    return 2 if report.incomplete_questions or (args.regular and not report.output_files) else 0
 
 
 if __name__ == '__main__':

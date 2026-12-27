@@ -1,18 +1,46 @@
-# 学习通自测题库导出工具
+# 学习通题库导出工具
 
-从学习通**已开通自测且当前账号可访问**的课程中导出题目。它不会自动答题，也不能导出没有自测入口的普通课程。
+支持学习通自测题库和普通课程回顾。普通课程模式通过当前账号的学生端入口读取题目，按课程和班级导出。
 
 ## 安装
 
 需要 Python 3.10 或更高版本：
 
 ```shell
-git clone https://github.com/notnotype/xxt.git
+git clone https://github.com/liuwanwan1/xxt.git
 cd xxt
 python -m pip install -r requirements.txt
 ```
 
 ## 使用
+
+### 普通课程
+
+运行以下命令后，按菜单序号选择课程。支持输入 `1,3`、`1-3` 或 `a` 批量导出。
+
+```shell
+python main.py --regular
+```
+
+每门课合并导出三类可回顾的题目。
+
+- **章节测验** 从学习记录中查找已完成的测验，核对章节、测验和作答记录。章节关闭或同一章内有无法区分的同名测验时跳过。
+- **作业** 读取标为“已完成”且能打开回顾页的作业。
+- **考试** 核对已完成的考试和学习记录中的截止时间，读取已截止且提供“查看试卷详情”入口的试卷。
+
+列表同时显示课程名和班级名。若出现同名课程，请核对班级后将 `课程ID:班级ID` 传给 `--course-id`。支持中英文冒号。只有一个班级时可以只填课程 ID。导出为 0 题时，程序会提示其他同名课程的完整代码。
+
+```shell
+python main.py --regular --list-courses
+python main.py --regular --course-id 课程ID:班级ID
+python main.py --regular --course-id 课程ID:班级ID --format docx json qbank txt xlsx
+```
+
+默认输出到 `out/`。打开 `*-latest.docx` 查看最新的带答案题库。普通课程和自测均默认生成 Word，按来源和题型分组，保留题号、选项、正确答案和可见解析。普通课程会尝试嵌入题目中的公式图片。缺少可确认答案、题目内容不完整或配图加载失败的题会跳过并在终端提示。没有可收录的题目时保留上一次的 Word 文件。
+
+使用 `--format docx json` 可同时保存原始记录。在 `*-latest.json` 中，`category` 标记来源，`answer` 保存页面公布的答案，`my_answer` 保存个人作答。缺少参考答案的题目标为 `missing_answer`，图片用 `[图片]` 占位。
+
+### 自测课程
 
 直接运行程序会登录学习通（并复用本地 `.xxt_session.json` 登录态，避免每次重登），进入**交互式选课菜单**，可按序号、范围（如 `1,3`、`1-3`）、`a`（全部）连续导出多门课程，并随时切换导出格式或输出目录：
 
@@ -32,16 +60,16 @@ python main.py --relogin
 python main.py --list-courses
 ```
 
-导出指定课程（默认生成符合 [HFUT-QuestionBank Schema](https://github.com/Junpgle/HFUT-QuestionBank/blob/main/docs/schemas/question-bank.schema.json) 的 `.qbank.json`）：
+导出指定课程的 Word 题库：
 
 ```shell
 python main.py --course-id 课程ID
 ```
 
-同时生成多种格式（可选 `qbank`、`json`、`txt`、`xlsx`）：
+同时生成多种格式：
 
 ```shell
-python main.py --course-id 课程ID --format qbank json txt xlsx --output-dir out
+python main.py --course-id 课程ID --format docx qbank json txt xlsx --output-dir out
 ```
 
 常用登录态参数：
@@ -60,14 +88,15 @@ python main.py --course-id 课程ID --class-id 班级ID --cpi CPI
 
 ## 课程范围与常见问题
 
-- 课程不出现在列表中，不代表登录失败；该列表只显示本工具能访问的**自测课程**。
+- 默认列表来自学校的自测目录。查看普通课程请使用 `--regular --list-courses`。
 - “未提供自测参数”表示课程没有开通兼容的自测页面，或页面结构已经变化；可检查课程是否存在自测入口，或在已知参数时使用上面的恢复路径。
 - 请不要在 issue、截图或聊天中公开账号、密码、Cookie 或令牌。
 - 登录和学校列表请求使用 HTTPS；密码仅在当前终端通过隐藏输入读取。
 
 ## 输出格式
 
-- Qbank（`.qbank.json`，默认）：严格符合 HFUT-QuestionBank 导入 Schema（`$schema`、`questions`、五种题型 `single` / `multiple` / `judgment` / `fill` / `big`、章节 `category` 等），可直接上传导入 Qbank。
+- Word（`.docx`，默认）按来源和题型排版，正确答案紧跟各题。
+- Qbank（`.qbank.json`）按 [HFUT-QuestionBank Schema](https://github.com/Junpgle/HFUT-QuestionBank/blob/main/docs/schemas/question-bank.schema.json) 生成可导入的题目。
 - JSON（`.json`）：原始题号、题干、选项、答案和解析状态，便于后续处理。
 - TXT（`.txt`）：便于直接阅读。
 - XLSX（`.xlsx`）：题干、A–F 选项、答案和解析状态分列，便于筛选。

@@ -100,6 +100,8 @@ celerybeat-schedule
 
 # Environments
 .env
+.env.*
+!.env.example
 .venv
 env/
 venv/
@@ -125,7 +127,14 @@ dmypy.json
 # Pyre type checker
 .pyre/
 
-out/*
+# Local sessions and generated question banks, including custom output directories
+.xxt_session.json*
 out/
-.xxt_session.json
+*(*)-latest.*
+*(*)-????-??-??_??-??.*
+
+# Legacy course screenshots
+/imgs/1.png
+/imgs/2.png
+/imgs/3.png
 .DS_Store
