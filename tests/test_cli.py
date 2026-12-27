@@ -20,9 +20,10 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(["json", "xlsx"], args.formats)
         self.assertEqual("exports", args.output_dir)
 
-    def test_defaults_to_qbank_format(self):
-        args = build_argument_parser().parse_args([])
-        self.assertEqual(("qbank",), args.formats)
+    def test_defaults_to_docx_format(self):
+        for argv in ([], ['--regular']):
+            args = build_argument_parser().parse_args(argv)
+            self.assertEqual(("docx",), args.formats)
 
     def test_manual_recovery_mode_skips_course_listing(self):
         client = Mock()

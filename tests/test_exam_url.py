@@ -191,6 +191,9 @@ class ExamPageParserTests(unittest.TestCase):
         self.assertEqual('26秋期末复习', ExamPageParser.exam_title(html))
         self.assertEqual(4, ExamPageParser.question_count(html, SINGLE_PAGE))
 
+    def test_subjective_type_falls_back_to_shared_heading_inference(self):
+        self.assertEqual('big', ExamPageParser._type_from_name('简答题'))
+
 
 class CrawlExamUrlTests(unittest.TestCase):
     def _client(self, pages):
@@ -241,9 +244,18 @@ class CrawlExamUrlTests(unittest.TestCase):
         with self.assertRaisesRegex(ExportError, 'reVersionTestStartNew'):
             XXT.parse_exam_url('https://example.com/exam-ans/exam/test/reVersionTestStartNew?courseId=1')
         with self.assertRaisesRegex(ExportError, 'reVersionTestStartNew'):
+            XXT.parse_exam_url('https://evil@mooc1.chaoxing.com/exam-ans/exam/test/reVersionTestStartNew?courseId=1')
+        with self.assertRaisesRegex(ExportError, 'reVersionTestStartNew'):
             XXT.parse_exam_url('https://mooc1.chaoxing.com/exam-ans/exam/test/examcode/examnotes?examId=1')
         with self.assertRaisesRegex(ExportError, 'enc'):
             XXT.parse_exam_url(EXAM_URL.replace('&enc=e1', ''))
+
+    def test_default_format_exports_docx_for_exam_url(self):
+        client = self._client([SINGLE_PAGE, MULTIPLE_PAGE, JUDGMENT_PAGE, UNANSWERED_PAGE])
+        with tempfile.TemporaryDirectory() as directory:
+            report = client.crawl_exam_url(EXAM_URL, output_dir=directory, course_name='大学英语2')
+            self.assertEqual(3, report.word_count)
+            self.assertEqual({'.docx'}, {path.suffix for path in report.output_files})
 
     def test_not_allowed_course_points_to_exam_url_workflow(self):
         client = XXT()
@@ -280,6 +292,11 @@ class ExamUrlCommandLineTests(unittest.TestCase):
         self.assertEqual(0, exit_code)
         self.assertEqual(EXAM_URL, client.crawl_exam_url.call_args.args[0])
         client.crawl_course.assert_not_called()
+
+    def test_regular_and_exam_url_are_mutually_exclusive(self):
+        with self.assertRaises(SystemExit) as ctx:
+            main(['--regular', '--exam-url', EXAM_URL])
+        self.assertEqual(2, ctx.exception.code)
 
 
 if __name__ == '__main__':
